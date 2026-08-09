@@ -1,5 +1,8 @@
 // LINE × Slack 統合スクリプト
 // 生徒・保護者・公式LINEとSlackを双方向に連携し、入退室管理・遅刻通知を自動化する。
+//
+// 設定値はすべてスクリプトプロパティから読む。チャンネルID・トークン・シート名を
+// コードに書かない（組織ごとに違う値をリポジトリに残さないため）。
 
 const PROPS = PropertiesService.getScriptProperties();
 
@@ -18,6 +21,12 @@ const OFFICIAL_LINE_CHANNEL_ID = PROPS.getProperty('OFFICIAL_LINE_CHANNEL_ID');
 const LATE_NOTIFY_CHANNEL_ID   = PROPS.getProperty('LATE_NOTIFY_CHANNEL_ID');
 const ERROR_NOTIFY_CHANNEL_ID  = PROPS.getProperty('ERROR_NOTIFY_CHANNEL_ID');
 
+// 削除済みの旧ボットのユーザーID（カンマ区切り・任意）。
+// 表示名が現行ボットと同じだと、メンション候補や過去メッセージのコピペで
+// 旧ボット宛のメンションが作られることがあるため、これも転送コマンドとして受け付ける。
+const SLACK_LEGACY_BOT_USER_IDS = String(PROPS.getProperty('LEGACY_BOT_USER_IDS') || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+
 // Spreadsheet / Drive
 const SPREADSHEET_ID  = PROPS.getProperty('SPREADSHEET_ID');
 const DRIVE_FOLDER_ID = PROPS.getProperty('DRIVE_FOLDER_ID');
@@ -29,6 +38,12 @@ const LINE_SHEET_NAME = PROPS.getProperty('LINE_SHEET_NAME')        || 'line';
 // Defaults
 const DEFAULT_CHANNEL = PROPS.getProperty('DEFAULT_CHANNEL') || 'line-general';
 const SCHOOL_NAME     = PROPS.getProperty('SCHOOL_NAME')     || '自習室';
+
+// Webアプリを守る合言葉。未設定なら認証なしで動く（開発用）
+const ROSTER_TOKEN = PROPS.getProperty('ROSTER_TOKEN');
+
+// 転送でDriveに残したファイルを保持する日数
+const FORWARD_FILE_RETENTION_DAYS = Number(PROPS.getProperty('FORWARD_FILE_RETENTION_DAYS') || 90);
 
 // Gmail subject patterns for check-in / check-out detection
 const CHECKIN_SUBJECT_SUFFIX  = PROPS.getProperty('CHECKIN_SUBJECT_SUFFIX')  || '登校お知らせ';
@@ -113,10 +128,10 @@ function safeSlackPost(channel, text, action) {
   }
 }
 
-function safeLinePush(to, msg, token, action) {
+function safeLinePush(to, msg, token, action, silent = false) {
   try {
     if (!to || String(to).length < 10) {
-      notifyApiError('LINE', action || 'push message', to, null, 'LINE IDが空または不正です');
+      if (!silent) notifyApiError('LINE', action || 'push message', to, null, 'LINE IDが空または不正です');
       return makeErrorResponse('invalid_line_user_id');
     }
 
@@ -129,12 +144,70 @@ function safeLinePush(to, msg, token, action) {
     });
 
     if (res.getResponseCode() !== 200) {
-      notifyApiError('LINE', action || 'push message', to, res);
+      if (!silent) notifyApiError('LINE', action || 'push message', to, res);
     }
     return res;
   } catch (err) {
-    notifyApiError('LINE', action || 'push message', to, null, String(err));
+    if (!silent) notifyApiError('LINE', action || 'push message', to, null, String(err));
     return makeErrorResponse(String(err));
+  }
+}
+
+function safeLinePushImage(to, imageUrl, token, action, silent = false) {
+  try {
+    if (!to || String(to).length < 10) {
+      if (!silent) notifyApiError('LINE', action || 'push image', to, null, 'LINE IDが空または不正です');
+      return makeErrorResponse('invalid_line_user_id');
+    }
+
+    const res = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
+      method: 'post',
+      contentType: 'application/json; charset=utf-8',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+      payload: JSON.stringify({ to: to, messages: [{ type: 'image', originalContentUrl: imageUrl, previewImageUrl: imageUrl }] }),
+      muteHttpExceptions: true
+    });
+
+    if (res.getResponseCode() !== 200) {
+      if (!silent) notifyApiError('LINE', action || 'push image', to, res);
+    }
+    return res;
+  } catch (err) {
+    if (!silent) notifyApiError('LINE', action || 'push image', to, null, String(err));
+    return makeErrorResponse(String(err));
+  }
+}
+
+/**
+ * LINE送信して、成功したときだけ true を返す。
+ *
+ * 「通知済」フラグは送信できたときだけ立てたい。送信に失敗したのにフラグを立てると
+ * 次のトリガーで再送されず、そのまま届かずに終わる。呼び出し側はこの戻り値で
+ * フラグを立てるかどうかを決める。
+ * 失敗を伝えるSlack通知は、同じ対象について1日1回に抑える（5分おきのトリガーで
+ * 鳴り続けるのを防ぐ）。
+ */
+function sendLineChecked(to, msg, token, name, action) {
+  const res = safeLinePush(to, msg, token, action, true);
+  try {
+    const code = res.getResponseCode();
+    const body = JSON.parse(res.getContentText() || '{}');
+    if (code === 200 && body.ok !== false) return true;
+
+    const today   = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+    const propKey = `fail_notif_${name}_${action}_${today}`;
+    if (!PROPS.getProperty(propKey)) {
+      safeSlackPost(
+        ERROR_NOTIFY_CHANNEL_ID,
+        `📵 LINE送信に失敗したため「通知済」をセットしませんでした（次回トリガーで再送します）\n` +
+        `対象：${name}（${action}）\nHTTP：${code}\n詳細：${res.getContentText()}`,
+        'LINE送信失敗→通知済セット抑止'
+      );
+      PROPS.setProperty(propKey, '1');
+    }
+    return false;
+  } catch (e) {
+    return false;
   }
 }
 
@@ -159,17 +232,20 @@ function buildParentLineMap_(lineValues) {
   return parentMap;
 }
 
-function isParentLineUserId_(lineUserId) {
-  const ss        = SpreadsheetApp.openById(SPREADSHEET_ID);
-  const lineSheet = ss.getSheetByName(LINE_SHEET_NAME);
-  const lineValues = lineSheet.getDataRange().getValues();
-  const target = String(lineUserId || "").trim();
-  if (!target) return false;
+/**
+ * 保護者UIDの集合を作る。
+ * 一括送信では宛先ごとに保護者かどうかを判定する必要があるが、
+ * 都度シートを読むと人数分の読み取りが発生する。シートは1回だけ読む。
+ */
+function buildParentUidSet_() {
+  const lineValues = SpreadsheetApp.openById(SPREADSHEET_ID)
+    .getSheetByName(LINE_SHEET_NAME).getDataRange().getValues();
+  const set = {};
   for (let i = 1; i < lineValues.length; i++) {
     const parentUid = String(lineValues[i][4] || "").trim();
-    if (parentUid && parentUid === target) return true;
+    if (parentUid) set[parentUid] = true;
   }
-  return false;
+  return set;
 }
 
 function syncStudentLineIds() {
@@ -196,11 +272,54 @@ function syncStudentLineIds() {
   }
 }
 
-function isDuplicate(spreadsheetId, eventId) {
-  const ss    = SpreadsheetApp.openById(spreadsheetId);
-  const sheet = ss.getSheetByName("イベントID");
-  if (!sheet) return false;
-  return sheet.getDataRange().getValues().some(row => row[0] === eventId);
+// ─── イベントの重複排除 ──────────────────────────────────────────────
+
+const EVENT_CLAIM_TTL_SEC = 21600;   // 6時間。Slackの再送ウィンドウより十分長い
+
+/**
+ * このイベントを「自分が処理する」と宣言する。
+ * 戻り値は 'claimed'（処理してよい）／'duplicate'（処理済み）／'locked'（判定できなかった）。
+ *
+ * Slackは3秒以内に応答が返らないと同じ event_id で再送してくる。
+ * 「処理済みか確認する」と「処理済みとして記録する」の間に隙間があると、
+ * その再送が割り込んで同じ投稿を2回転送してしまう。そこでスクリプトロックで原子的にする。
+ *
+ * **ロックの中でスプレッドシートを触らない。** 判定にシートの読み書きを入れていた頃は
+ * ロックを分単位で握ってしまい、その間に届いた再送がロック待ちで落ちて逆に不達になった。
+ * 判定はCacheServiceだけで行い、ロックの保持をミリ秒に抑える。
+ * シートへの記録は監査用なので recordEventId_ でロックの外・転送のあとに回す。
+ */
+function claimEventId_(eventId) {
+  const cache = CacheService.getScriptCache();
+  const key   = "claim_" + eventId;
+  const lock  = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+  } catch (err) {
+    // キャッシュを見るだけなので、ここに来るのは異常。黙って捨てると
+    // 「送ったのに何も起きない」になるため、呼び出し側から知らせる。
+    Logger.log("イベントIDのロック取得に失敗: " + eventId + " / " + err);
+    return "locked";
+  }
+  try {
+    if (cache.get(key)) return "duplicate";
+    cache.put(key, "1", EVENT_CLAIM_TTL_SEC);
+    return "claimed";
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 処理済みイベントの監査ログ。二重転送を調べるときの起点になるので残すが、
+ * 転送の可否はここに依存させない（シートが遅くても落ちても転送を止めない）。
+ */
+function recordEventId_(spreadsheetId, eventId) {
+  try {
+    saveEventId(spreadsheetId, eventId);
+  } catch (err) {
+    Logger.log("イベントIDのシート記録に失敗（転送は実施済み）: " + eventId + " / " + err);
+  }
 }
 
 function saveEventId(spreadsheetId, eventId) {
@@ -209,7 +328,8 @@ function saveEventId(spreadsheetId, eventId) {
   if (!sheet) sheet = ss.insertSheet("イベントID");
   sheet.appendRow([eventId, new Date()]);
   const lastRow = sheet.getLastRow();
-  if (lastRow > 500) sheet.deleteRows(1, 500);
+  // 常に直近500件は残す。一度に全部消すと、削除直後に届いた再送を弾けなくなる。
+  if (lastRow > 600) sheet.deleteRows(1, lastRow - 500);
 }
 
 function upsertOfficialLineUser_(userId, displayName) {
@@ -244,8 +364,24 @@ function upsertOfficialLineUser_(userId, displayName) {
 
 // ─── GAS Webアプリ エンドポイント ────────────────────────────────────
 
+/**
+ * 合言葉が設定されていれば、一致する呼び出しにだけ応じる。
+ * GASのWebアプリURLは知っていれば誰でも叩けるので、名簿の取得と一括送信は保護する。
+ */
+function isAuthorizedRosterRequest_(given) {
+  if (!ROSTER_TOKEN) return true;
+  return String(given || "") === ROSTER_TOKEN;
+}
+
 function doGet(e) {
-  const callback   = e && e.parameter ? e.parameter.callback : "";
+  const callback = e && e.parameter ? e.parameter.callback : "";
+
+  if (!isAuthorizedRosterRequest_(e && e.parameter ? e.parameter.token : "")) {
+    const denied = JSON.stringify({ error: "unauthorized" });
+    return ContentService.createTextOutput(callback ? callback + '(' + denied + ')' : denied)
+      .setMimeType(ContentService.MimeType.JAVASCRIPT);
+  }
+
   const ss         = SpreadsheetApp.openById(SPREADSHEET_ID);
   const lineSheet  = ss.getSheetByName(LINE_SHEET_NAME);
   const lineValues = lineSheet.getDataRange().getValues();
@@ -285,13 +421,21 @@ function doPost(e) {
 
   // LINE一括送信
   if (data.students) {
+    if (!isAuthorizedRosterRequest_(data.token)) {
+      return ContentService.createTextOutput(JSON.stringify({ error: "unauthorized" }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    const parentUids = buildParentUidSet_();   // シートは1回だけ読む
     const results = data.students.map(s => {
       try {
         const lineUserId = String(s.lineUserId || "").trim();
-        const isParent   = isParentLineUserId_(lineUserId);
+        const isParent   = parentUids[lineUserId] === true;
         const token      = isParent ? LINE_ACCESS_TOKEN_PARENT : LINE_ACCESS_TOKEN_STUDENT;
         const action     = isParent ? `保護者LINE送信: ${s.name}` : `生徒LINE送信: ${s.name}`;
-        const res        = safeLinePush(lineUserId, s.message, token, action);
+        const res        = s.imageUrl
+          ? safeLinePushImage(lineUserId, s.imageUrl, token, action)
+          : safeLinePush(lineUserId, s.message, token, action);
         const code       = res.getResponseCode();
 
         if (code === 200) return { name: s.name, status: 'sent', recipient: isParent ? 'parent' : 'student' };
@@ -315,6 +459,7 @@ function doPost(e) {
         ];
         const matched     = msgPatterns.find(({ pattern }) => pattern.test(rawMsg) || pattern.test(detail));
         const friendlyMsg = matched?.label || statusMap[code] || `エラー(${code}): ${rawMsg}`;
+        Logger.log(`LINE送信失敗 [${s.name} / ${isParent ? '保護者' : '生徒'}]: ${code} / ${rawMsg}${detail ? ' / ' + detail : ''}`);
         return { name: s.name, status: 'failed', recipient: isParent ? 'parent' : 'student', error: friendlyMsg, code };
       } catch (err) {
         notifyApiError('LINE', `LINE送信: ${s.name}`, s.lineUserId, null, String(err));
@@ -324,7 +469,7 @@ function doPost(e) {
     return ContentService.createTextOutput(JSON.stringify({ results })).setMimeType(ContentService.MimeType.JSON);
   }
 
-  // Slack Event API 署名検証
+  // Slack Event API の疎通確認
   if (data.type === "url_verification") {
     return ContentService.createTextOutput(JSON.stringify({ challenge: data.challenge })).setMimeType(ContentService.MimeType.JSON);
   }
@@ -332,15 +477,46 @@ function doPost(e) {
   // Slackからのメッセージ（Slack→LINE転送）
   if (data.event && data.event.type === "message" && !data.event.bot_id) {
     const subtype = data.event.subtype || "";
-    if (subtype !== "" && subtype !== "file_share") return ContentService.createTextOutput("OK");
+    if (subtype !== "" && subtype !== "file_share" && subtype !== "message_changed") {
+      return ContentService.createTextOutput("OK");
+    }
 
     const eventId = data.event_id || data.event.ts;
-    if (isDuplicate(SPREADSHEET_ID, eventId)) return ContentService.createTextOutput("OK");
-    saveEventId(SPREADSHEET_ID, eventId);
+    const claim   = claimEventId_(eventId);
+    if (claim !== "claimed") {
+      // 重複は黙って捨てる（再送のたびに鳴ってしまう）。判定できなかったときだけ知らせる。
+      // lockedはキャッシュ未記録なのでSlackの自動再送（1分後・5分後）が成功しうる。
+      // すぐの再投稿を促すと二重になるため、待ってから、と案内する。
+      if (claim === "locked" && subtype !== "message_changed" &&
+          findMentionedBotId_(data.event.text || "")) {
+        notifyForwardFailure_(data.event.channel,
+          "処理が混み合っていて転送できませんでした。Slackが自動で再送することがあります。\n" +
+          "数分待ってもLINEに届いていない場合は、もう一度投稿してください。");
+      }
+      return ContentService.createTextOutput("OK");
+    }
 
-    const text = data.event.text || "";
-    if (text.includes("<@" + BOT_USER_ID + ">") && text.includes("転送")) handleSlackToLine(data.event);
-    return ContentService.createTextOutput("OK");
+    try {
+      if (subtype === "message_changed") {
+        notifyEditedNotForwarded_(data.event);
+        return ContentService.createTextOutput("OK");
+      }
+
+      const text       = data.event.text || "";
+      const forwardCmd = parseSlackForwardCommand_(text);
+      if (forwardCmd) {
+        handleSlackToLine(data.event, forwardCmd);
+      } else if (findMentionedBotId_(text)) {
+        // メンションはされているのに宛先語が読めない＝黙って落ちるので知らせる
+        notifyForwardFailure_(data.event.channel,
+          "宛先の指定が読み取れませんでした。\n" +
+          "メンションの直後に「転送」「保護者」「全員」のいずれかを、空白で区切って書いてください。");
+      }
+      return ContentService.createTextOutput("OK");
+    } finally {
+      // 監査用。「記録あり＝claim済み」の意味を保つため、本処理が例外で落ちても残す
+      recordEventId_(SPREADSHEET_ID, eventId);
+    }
   }
 
   // LINEからのWebhook（生徒・保護者・公式）
@@ -351,12 +527,21 @@ function doPost(e) {
     const isOfficialWebhook = (data.destination === OFFICIAL_BOT_USER_ID);
 
     data.events.forEach(event => {
-      if (event.type === "message" && ["text","image","file","sticker"].includes(event.message.type)) {
-        const userId  = event.source.userId;
-        const message = event.message.text || "";
-        if      (isOfficialWebhook) handleOfficialLine(userId, message, event);
-        else if (isParentWebhook)   handleParentLine(userId, message, sheet, values, event);
-        else                        handleStudentLine(userId, message, sheet, values, event);
+      if (event.type === "message" && ["text", "image", "file", "sticker"].includes(event.message.type)) {
+        // LINE側が同じイベントを再送してきても二重に処理しない
+        const lineEventId = event.webhookEventId || (event.message ? event.message.id : "");
+        const lineClaimId = lineEventId ? "line_" + lineEventId : "";
+        if (lineClaimId && claimEventId_(lineClaimId) !== "claimed") return;
+
+        try {
+          const userId  = event.source.userId;
+          const message = event.message.text || "";
+          if      (isOfficialWebhook) handleOfficialLine(userId, message, event);
+          else if (isParentWebhook)   handleParentLine(userId, message, sheet, values, event);
+          else                        handleStudentLine(userId, message, sheet, values, event);
+        } finally {
+          if (lineClaimId) recordEventId_(SPREADSHEET_ID, lineClaimId);
+        }
       }
     });
   }
@@ -403,8 +588,16 @@ function handleStudentLine(userId, message, sheet, values, event) {
   if (!found) sheet.appendRow([userId, lineName]);
 
   if (event.message.type === 'text') {
-    let response = sendToSlack(targetChannel, finalName, message);
-    let result   = JSON.parse(response.getContentText());
+    // 1回目は channel_not_found が想定内なので、エラー通知を出さずに直接叩く
+    let response = UrlFetchApp.fetch('https://slack.com/api/chat.postMessage', {
+      method: 'post',
+      contentType: 'application/json; charset=utf-8',
+      headers: { 'Authorization': 'Bearer ' + SLACK_BOT_TOKEN },
+      payload: JSON.stringify({ channel: "#" + targetChannel, text: "<!channel>\n名前：" + finalName + "\n内容：" + message }),
+      muteHttpExceptions: true
+    });
+    let result = {};
+    try { result = JSON.parse(response.getContentText() || '{}'); } catch (e) {}
 
     if (!result.ok && result.error === "channel_not_found" && finalName) {
       const cleanName = finalName.replace(/\s/g, "");
@@ -412,13 +605,17 @@ function handleStudentLine(userId, message, sheet, values, event) {
         "https://slack.com/api/conversations.list?types=public_channel,private_channel&limit=1000",
         { headers: { "Authorization": "Bearer " + SLACK_BOT_TOKEN }, muteHttpExceptions: true }
       );
-      const channels = (JSON.parse(res.getContentText() || '{}').channels || []);
-      for (let ch of channels) {
+      if (res.getResponseCode() !== 200) notifyApiError('Slack', 'conversations.list', finalName, res);
+      const listBody = JSON.parse(res.getContentText() || '{}');
+      if (!listBody.ok) notifyApiError('Slack', 'conversations.list', finalName, res);
+      for (let ch of (listBody.channels || [])) {
         if (ch.name.replace(/\s/g, "").includes(cleanName)) { targetChannel = ch.name; break; }
       }
+      // 2回目以降はエラー通知あり
       response = sendToSlack(targetChannel, finalName, message);
       result   = JSON.parse(response.getContentText());
     }
+
     if (!result.ok) sendToSlack(DEFAULT_CHANNEL, finalName, message);
   }
   if (event.message.type === 'image')   transferLineImageToSlack(event.message.id, targetChannel, finalName, LINE_ACCESS_TOKEN_STUDENT);
@@ -460,43 +657,312 @@ function handleParentLine(userId, message, sheet, values, event) {
   if (event.message.type === 'sticker') safeSlackPost(PARENT_CHANNEL_ID, "<!channel>\n名前：" + name + "\n内容：【スタンプ】", "保護者LINEスタンプからSlack転送");
 }
 
+// ─── Slack本文の解釈 ─────────────────────────────────────────────────
+
+const SLACK_FORWARD_KEYWORDS = ["転送", "保護者", "全員"];
+
+/** 本文からボット宛メンションを探す。<@ID> と <@ID|name> の両形式に対応 */
+function findMentionedBotId_(text) {
+  const raw = String(text || "");
+  const ids = [BOT_USER_ID].concat(SLACK_LEGACY_BOT_USER_IDS).filter(Boolean);
+  for (let i = 0; i < ids.length; i++) {
+    if (new RegExp("<@" + ids[i] + "(?:\\|[^>]*)?>").test(raw)) return ids[i];
+  }
+  return null;
+}
+
+/** 宛先語の直後が区切り・文末・別の宛先語のときだけ、宛先語として認める */
+function isForwardKeywordBoundary_(rest) {
+  if (rest === "") return true;
+  if (/^[\s　:：、,]/.test(rest)) return true;
+  return SLACK_FORWARD_KEYWORDS.some(k => rest.indexOf(k) === 0);
+}
+
+/**
+ * Slack本文を「宛先指定」と「本文」に分解する。
+ *
+ * 宛先語（転送 / 保護者 / 全員）は、メンションを除いた文頭に単語として並んでいる
+ * ものだけを見る。文中に同じ語があっても宛先判定にも本文にも影響しない。
+ *   「@bot 転送 保護者会は明日です」→ 生徒へ「保護者会は明日です」
+ *   「@bot 保護者から連絡がありました」→ null（転送しない）
+ *
+ * 単純な indexOf("転送") や replace("転送", "") では、本文中の語を宛先と誤認したり
+ * 本文から文字を削ってしまう。
+ *
+ * @return {?{isBoth:boolean, isParent:boolean, isStudent:boolean, body:string}}
+ */
+function parseSlackForwardCommand_(text) {
+  const raw = String(text || "");
+  if (!findMentionedBotId_(raw)) return null;
+
+  let rest = raw.replace(/<@[A-Z0-9]+(?:\|[^>]*)?>/g, " ").replace(/^[\s　]+/, "");
+
+  const found = {};
+  for (;;) {
+    const hit = SLACK_FORWARD_KEYWORDS.find(k =>
+      rest.indexOf(k) === 0 && isForwardKeywordBoundary_(rest.slice(k.length))
+    );
+    if (!hit) break;
+    found[hit] = true;
+    rest = rest.slice(hit.length).replace(/^[\s　:：、,]+/, "");
+  }
+  if (!found["転送"] && !found["保護者"] && !found["全員"]) return null;
+
+  const isBoth   = !!found["全員"];
+  const isParent = !isBoth && !!found["保護者"];
+  return { isBoth: isBoth, isParent: isParent, isStudent: !isBoth && !isParent, body: rest.trim() };
+}
+
+/**
+ * Slackの絵文字コード（"1f647-200d-2642-fe0f"）を実際の文字にする。
+ * 読めない値なら空文字を返し、呼び出し側で「原文のまま残す」判断に使う。
+ */
+function codePointsToChar_(unicode) {
+  const parts = String(unicode || "").split("-");
+  const codes = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (!/^[0-9a-f]{1,6}$/i.test(parts[i])) return "";
+    const n = parseInt(parts[i], 16);
+    if (!(n >= 0 && n <= 0x10FFFF)) return "";
+    codes.push(n);
+  }
+  if (!codes.length) return "";
+  try { return String.fromCodePoint.apply(null, codes); }
+  catch (err) { return ""; }
+}
+
+/**
+ * Slackがイベントに載せてくる blocks から「絵文字名 → 置換後の文字列」を作る。
+ *
+ * blocksはSlack自身がその投稿をどう解釈したかの記録なので、変換表として最も正確
+ * （こちらで絵文字名の辞書を抱え込まなくて済む）。
+ * ・標準絵文字     … {type:"emoji", name:"bow", unicode:"1f647-…"} → その文字
+ * ・カスタム絵文字 … unicodeを持たない。LINEでは表示できないので空文字＝削除する
+ *
+ * ここに載らなかった :xxx: は絵文字ではないので、呼び出し側で一切触らない
+ * （"16:30:45" のような時刻表記を壊さないため）。
+ */
+function buildSlackEmojiMap_(blocks) {
+  const map = Object.create(null);
+  const walk = els => {
+    if (!Array.isArray(els)) return;
+    els.forEach(el => {
+      if (!el || typeof el !== "object") return;
+      if (el.type === "emoji" && el.name) {
+        const ch = el.unicode ? codePointsToChar_(el.unicode) : "";
+        // unicodeが読めなかった標準絵文字は原文を残したいので登録しない
+        if (ch || !el.unicode) map[el.name] = ch;
+      }
+      walk(el.elements);
+    });
+  };
+  walk(blocks);
+  return map;
+}
+
+/**
+ * :bow: のようなショートコードをUnicode絵文字に置き換える。
+ *
+ * **探すパターンは変換表のキーから組み立てる。** ":任意の文字列:" を探す作りにすると、
+ * 「https://…です:pray:」の https: から です: までを一続きとして食ってしまい、
+ * その中の絵文字を取りこぼす。時刻の "16:30:45" を壊さないためでもある。
+ */
+function replaceSlackEmoji_(text, emojiMap) {
+  const map   = emojiMap || Object.create(null);
+  const names = Object.keys(map);
+  let out = String(text || "");
+  if (names.length) {
+    const pattern = names.map(n => n.replace(/[.*+?^${}()|[\]\\\-]/g, "\\$&")).join("|");
+    out = out.replace(new RegExp(":(" + pattern + "):", "g"), (m, name) => map[name]);
+  }
+  return out.replace(/:skin-tone-[1-6]:/g, "");   // 肌の色の指定は絵文字本体に含まれている
+}
+
+/**
+ * Slack記法をLINEで読める素のテキストに直す。
+ * ・<https://x> / <https://x|ラベル> … リンク記法の山括弧を外す
+ * ・<mailto:a@b|a@b> <tel:…>        … アドレス・番号だけにする
+ * ・<#C123|general>                 … #general（名前が無ければ消す）
+ * ・<!channel> <!here>              … LINEでは意味がないので消す
+ * ・&amp; &lt; &gt;                 … Slackがエスケープするのはこの3文字だけ
+ *
+ * **山括弧を外してからデコードする。** 逆にすると、本文に書かれた
+ * 「&lt;https://…&gt;」がリンク記法として解釈されてしまう。
+ */
+function unescapeSlackText_(text) {
+  let out = String(text || "");
+
+  out = out.replace(/<!subteam\^[A-Z0-9]+(?:\|([^>]*))?>/g, (m, label) => label || "");
+  out = out.replace(/<!(?:channel|here|everyone)(?:\|[^>]*)?>/g, "");
+  out = out.replace(/<#[A-Z0-9]+(?:\|([^>]*))?>/g, (m, name) => name ? "#" + name : "");
+  out = out.replace(/<(?:mailto|tel):([^>|]+)(?:\|[^>]*)?>/g, "$1");
+
+  out = out.replace(/<((?:https?|ftp):\/\/[^>|]+)(?:\|([^>]*))?>/g, (m, url, label) => {
+    const plain = String(label || "").trim();
+    if (!plain) return url;
+    // Slackが表示用にURLを切り詰めただけのラベルなら、URLだけでよい
+    const core = plain.replace(/[…\.]+$/, "");
+    if (core.length >= 5 && url.indexOf(core) >= 0) return url;
+    return plain + " " + url;   // LINEではリンクにできないのでURLも残す
+  });
+
+  return out.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+}
+
+/** Slackの投稿本文を、LINEに送れる素のテキストにする */
+function toLineText_(text, blocks) {
+  return unescapeSlackText_(replaceSlackEmoji_(text, buildSlackEmojiMap_(blocks)));
+}
+
 // ─── Slack→LINE転送 ──────────────────────────────────────────────────
 
-function handleSlackToLine(event) {
-  const text         = event.text || "";
-  const cleanMessage = text.replace(/<@[A-Z0-9]+>/g, "").replace("転送", "").trim();
+/**
+ * 投稿の編集（message_changed）は転送されないので、それを知らせる。
+ * リンク展開などでも message_changed は飛ぶため、
+ * 「人が編集した」かつ「本文が実際に変わった」かつ「ボット宛メンションがある」ときだけ通知する。
+ */
+function notifyEditedNotForwarded_(event) {
+  const msg  = event.message || {};
+  const prev = event.previous_message || {};
+  if (msg.bot_id || msg.subtype === "bot_message") return;
+  if (!msg.edited) return;
+  const newText = String(msg.text || "");
+  if (newText === String(prev.text || "")) return;
+  if (!findMentionedBotId_(newText)) return;
+  notifyForwardFailure_(event.channel,
+    "投稿を編集しても転送されません（編集前の内容がLINEに届いている場合があります）。\n" +
+    "編集ではなく、新しいメッセージとして投稿し直してください。");
+}
+
+/** 転送できなかったことを、投稿されたチャンネル自体に知らせる */
+function notifyForwardFailure_(channel, reason) {
+  safeSlackPost(channel, "⚠️ LINEに転送されていません\n" + reason, "転送失敗通知");
+}
+
+/**
+ * チャンネル名に対応するLINE IDを lineシートから拾う。
+ * ・完全一致を優先し、1件も無ければ部分一致に落とす
+ *   （「山本」と「山本勇」のような包含関係で他人に飛ぶのを防ぐ）
+ * ・同じ氏名の行が複数あれば全員分を返す（保護者が父母2人など）
+ * ・同一UIDの重複登録は1件にまとめる
+ * ・別々の氏名が同時に一致したときは送らず conflict に氏名を入れて返す
+ * @return {{ids: string[], name: string, conflict: string[]}}
+ */
+function lookupLineIds_(values, channelName, nameCol, idCol) {
+  const cleanCh = String(channelName || "").replace(/\s/g, "");
+  const exact   = {};
+  const partial = {};
+  for (let i = 1; i < values.length; i++) {
+    const name = String(values[i][nameCol] || "").replace(/\s/g, "");
+    const id   = String(values[i][idCol]   || "").trim();
+    if (!name || !id) continue;
+    if (cleanCh === name)            (exact[name]   = exact[name]   || []).push(id);
+    else if (cleanCh.includes(name)) (partial[name] = partial[name] || []).push(id);
+  }
+  const hits  = Object.keys(exact).length ? exact : partial;
+  const names = Object.keys(hits);
+  if (names.length === 0) return { ids: [], name: "", conflict: [] };
+
+  const ids = [];
+  names.forEach(n => hits[n].forEach(id => { if (ids.indexOf(id) === -1) ids.push(id); }));
+  // 氏名の表記が複数あってもUIDが1つなら同一人物（表記ゆれ対策の複数行登録）とみなして送る。
+  // 別々のUIDにまたがったときだけ、別人の可能性があるので送らない。
+  if (names.length > 1 && ids.length > 1) return { ids: [], name: "", conflict: names };
+  return { ids: ids, name: names.join("・"), conflict: [] };
+}
+
+/** 転送用のLINE送信。失敗したらそのチャンネルに知らせる */
+function pushForwardLine_(to, msg, token, action, label, channel) {
+  const res  = safeLinePush(to, msg, token, action);
+  const code = res.getResponseCode();
+  if (code === 200) return true;
+  notifyForwardFailure_(channel, `${label}へのLINE送信に失敗しました（HTTP ${code}）\n${res.getContentText()}`);
+  return false;
+}
+
+function handleSlackToLine(event, forwardCmd) {
+  const cmd = forwardCmd || parseSlackForwardCommand_(event.text || "");
+  if (!cmd) return;
+  const isBothMode    = cmd.isBoth;
+  const isParentMode  = cmd.isParent;
+  const isStudentMode = cmd.isStudent;
+
+  // Slackの本文は絵文字が :bow:、URLが <https://…>、& が &amp; のまま来るので、
+  // LINEで読める素のテキストに直してから送る。
+  const cleanMessage = toLineText_(cmd.body, event.blocks);
 
   const profileRes = UrlFetchApp.fetch("https://slack.com/api/users.info?user=" + event.user, {
     headers: { "Authorization": "Bearer " + SLACK_BOT_TOKEN }, muteHttpExceptions: true
   });
   if (profileRes.getResponseCode() !== 200) { notifyApiError('Slack', 'users.info', event.user, profileRes); return; }
-  const senderName = JSON.parse(profileRes.getContentText() || '{}').user?.real_name || "スタッフ";
+  const profileBody = JSON.parse(profileRes.getContentText() || '{}');
+  if (!profileBody.ok) { notifyApiError('Slack', 'users.info', event.user, profileRes); return; }
+  const senderName = profileBody.user.real_name || "スタッフ";
 
+  // 投稿されたチャンネルだけを直接引く。
+  // conversations.list は1000件の頭打ちとページングの問題があるためここでは使わない。
   const chRes = UrlFetchApp.fetch(
-    "https://slack.com/api/conversations.list?types=public_channel,private_channel&limit=1000",
+    "https://slack.com/api/conversations.info?channel=" + encodeURIComponent(event.channel),
     { headers: { "Authorization": "Bearer " + SLACK_BOT_TOKEN }, muteHttpExceptions: true }
   );
-  const channels    = JSON.parse(chRes.getContentText() || '{}').channels || [];
-  let   channelName = null;
-  for (let ch of channels) { if (ch.id === event.channel) { channelName = ch.name; break; } }
-  if (!channelName) return;
-
-  const sheet  = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(LINE_SHEET_NAME);
-  const values = sheet.getDataRange().getValues();
-  let lineUserId = null;
-
-  for (let i = 1; i < values.length; i++) {
-    const cCol         = (values[i][2] || "").replace(/\s/g, "");
-    const cleanChannel = channelName.replace(/\s/g, "");
-    if (cCol !== "" && cleanChannel.includes(cCol)) { lineUserId = values[i][0]; break; }
-  }
-
-  if (!lineUserId) {
-    safeSlackPost(event.channel, "⚠️ LINE ID不明のため転送できませんでした。", "SlackからLINE転送: LINE ID不明通知");
+  if (chRes.getResponseCode() !== 200) { notifyApiError('Slack', 'conversations.info', event.channel, chRes); return; }
+  const chBody = JSON.parse(chRes.getContentText() || '{}');
+  const channelName = chBody.ok && chBody.channel ? String(chBody.channel.name || "") : "";
+  if (!channelName) {
+    notifyApiError('Slack', 'conversations.info', event.channel, chRes);
+    notifyForwardFailure_(event.channel,
+      `このチャンネルの情報を取得できませんでした（${chBody.error || "チャンネル名が取得できません"}）。`);
     return;
   }
 
-  if (cleanMessage) safeLinePush(lineUserId, cleanMessage + "（" + senderName + "）", LINE_ACCESS_TOKEN_STUDENT, "Slackから生徒LINE転送");
+  const sheet  = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(LINE_SHEET_NAME);
+  const values = sheet.getDataRange().getValues();
+
+  const needStudent = isStudentMode || isBothMode;
+  const needParent  = isParentMode  || isBothMode;
+  const studentHit  = lookupLineIds_(values, channelName, 2, 0);
+  const parentHit   = lookupLineIds_(values, channelName, 6, 4);
+
+  if (needStudent && studentHit.conflict.length) {
+    notifyForwardFailure_(event.channel,
+      `チャンネル名「${channelName}」に複数の氏名が一致しました（${studentHit.conflict.join("・")}）。` +
+      `誤送信を避けるため送信していません。lineシートの氏名を確認してください。`);
+    return;
+  }
+  if (needParent && parentHit.conflict.length) {
+    notifyForwardFailure_(event.channel,
+      `チャンネル名「${channelName}」に複数の氏名（保護者側）が一致しました（${parentHit.conflict.join("・")}）。` +
+      `誤送信を避けるため送信していません。lineシートの氏名を確認してください。`);
+    return;
+  }
+
+  const studentLineIds = studentHit.ids;
+  const parentLineIds  = parentHit.ids;
+
+  if (!studentLineIds.length && !parentLineIds.length) {
+    notifyForwardFailure_(event.channel, `チャンネル名「${channelName}」に一致する行がlineシートに見つかりませんでした。`);
+    return;
+  }
+  if (needStudent && !studentLineIds.length) {
+    notifyForwardFailure_(event.channel, `生徒のLINE IDがlineシートに見つかりませんでした（チャンネル名：${channelName}）。生徒には届いていません。`);
+  }
+  if (needParent && !parentLineIds.length) {
+    notifyForwardFailure_(event.channel, `保護者のLINE IDがlineシートに見つかりませんでした（チャンネル名：${channelName}）。保護者には届いていません。`);
+  }
+
+  const studentLabel = i => `生徒${studentLineIds.length > 1 ? "(" + (i + 1) + "人目)" : ""}`;
+  const parentLabel  = i => `保護者${parentLineIds.length  > 1 ? "(" + (i + 1) + "人目)" : ""}`;
+
+  if (cleanMessage) {
+    if (needStudent) {
+      studentLineIds.forEach((id, i) =>
+        pushForwardLine_(id, cleanMessage, LINE_ACCESS_TOKEN_STUDENT, "Slackから生徒LINE転送", studentLabel(i), event.channel));
+    }
+    if (needParent) {
+      parentLineIds.forEach((id, i) =>
+        pushForwardLine_(id, cleanMessage, LINE_ACCESS_TOKEN_PARENT, "Slackから保護者LINE転送", parentLabel(i), event.channel));
+    }
+  }
 
   let fileIds = (event.files || []).map(f => f.id).filter(Boolean);
   if (fileIds.length === 0 && event.file_id)               fileIds = [event.file_id];
@@ -508,10 +974,11 @@ function handleSlackToLine(event) {
         headers: { "Authorization": "Bearer " + SLACK_BOT_TOKEN }, muteHttpExceptions: true
       });
       const fileInfo = JSON.parse(infoRes.getContentText() || '{}');
-      if (!fileInfo.ok) { notifyApiError('Slack', 'files.info', fileId, infoRes); continue; }
+      if (infoRes.getResponseCode() !== 200 || !fileInfo.ok) { notifyApiError('Slack', 'files.info', fileId, infoRes); continue; }
 
-      const file     = fileInfo.file;
-      const fileRes  = UrlFetchApp.fetch(file.url_private_download || file.url_private, {
+      const file        = fileInfo.file;
+      const downloadUrl = file.url_private_download || file.url_private;
+      const fileRes     = UrlFetchApp.fetch(downloadUrl, {
         headers: { "Authorization": "Bearer " + SLACK_BOT_TOKEN }, muteHttpExceptions: true
       });
       if (fileRes.getResponseCode() !== 200) { notifyApiError('Slack', 'SlackファイルDL', fileId, fileRes); continue; }
@@ -519,8 +986,18 @@ function handleSlackToLine(event) {
       const folder    = DriveApp.getFolderById(DRIVE_FOLDER_ID);
       const driveFile = folder.createFile(fileRes.getBlob().setName(file.name));
       driveFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-      safeLinePush(lineUserId, `【${senderName}】からファイルが届きました📄\nファイル名：${file.name}\n${driveFile.getUrl()}`, LINE_ACCESS_TOKEN_STUDENT, "SlackファイルをLINE転送");
+      const fileMsg = `【${senderName}】からファイルが届きました📄\nファイル名：${file.name}\n${driveFile.getUrl()}`;
+
+      if (needStudent) {
+        studentLineIds.forEach((id, i) =>
+          pushForwardLine_(id, fileMsg, LINE_ACCESS_TOKEN_STUDENT, "SlackファイルをLINE転送(生徒)", studentLabel(i), event.channel));
+      }
+      if (needParent) {
+        parentLineIds.forEach((id, i) =>
+          pushForwardLine_(id, fileMsg, LINE_ACCESS_TOKEN_PARENT, "SlackファイルをLINE転送(保護者)", parentLabel(i), event.channel));
+      }
     } catch (err) {
+      Logger.log("ファイル転送エラー: " + err);
       notifyApiError('LINE/Slack', 'SlackファイルをLINE転送', fileId, null, String(err));
       safeSlackPost(event.channel, "⚠️ ファイルの転送に失敗しました：" + fileId + "\n" + err, "Slackファイル転送失敗通知");
     }
@@ -553,8 +1030,8 @@ function checkCheckin() {
           : String(data[i][COL.CHECKIN]).trim();
         const parentId = String(data[i][COL.PARENT_LINE_ID] || "").trim();
         if (parentId.length > 10) {
-          sendLineWithToken(parentId, `【${SCHOOL_NAME}】\n${name}さんが${checkinTime}に登校しました。`, LINE_ACCESS_TOKEN_PARENT);
-          sheet.getRange(i + 1, COL.PARENT_CHECKIN_NOTIF + 1).setValue('通知済');
+          const ok = sendLineChecked(parentId, `【${SCHOOL_NAME}】\n${name}さんが${checkinTime}に登校しました。`, LINE_ACCESS_TOKEN_PARENT, name, '登校通知(保護者)');
+          if (ok) sheet.getRange(i + 1, COL.PARENT_CHECKIN_NOTIF + 1).setValue('通知済');
         }
       }
       continue;
@@ -567,8 +1044,8 @@ function checkCheckin() {
       sheet.getRange(i + 1, COL.NAME + 1).setBackground(null);
       const parentId = String(data[i][COL.PARENT_LINE_ID] || "").trim();
       if (parentId.length > 10 && data[i][COL.PARENT_CHECKIN_NOTIF] !== '通知済') {
-        sendLineWithToken(parentId, `【${SCHOOL_NAME}】\n${name}さんが${timeStr}に登校しました。`, LINE_ACCESS_TOKEN_PARENT);
-        sheet.getRange(i + 1, COL.PARENT_CHECKIN_NOTIF + 1).setValue('通知済');
+        const ok = sendLineChecked(parentId, `【${SCHOOL_NAME}】\n${name}さんが${timeStr}に登校しました。`, LINE_ACCESS_TOKEN_PARENT, name, '登校通知(保護者)');
+        if (ok) sheet.getRange(i + 1, COL.PARENT_CHECKIN_NOTIF + 1).setValue('通知済');
       }
       continue;
     }
@@ -577,16 +1054,18 @@ function checkCheckin() {
     if (!isNaN(promiseMin) && nowMin - promiseMin >= 10) {
       sheet.getRange(i + 1, COL.NAME + 1).setBackground('#ffcccc');
       if (data[i][COL.STUDENT_LATE_NOTIF] !== '通知済') {
-        sendLineWithToken(data[i][COL.STUDENT_LINE_ID], `【${SCHOOL_NAME}】\n${name}さん、約束から10分経ちました。自習室に来てください！`, LINE_ACCESS_TOKEN_STUDENT);
-        sheet.getRange(i + 1, COL.STUDENT_LATE_NOTIF + 1).setValue('通知済');
-        const promiseTime = String(data[i][COL.PROMISE_IN] instanceof Date
-          ? Utilities.formatDate(data[i][COL.PROMISE_IN], 'Asia/Tokyo', 'HH:mm')
-          : data[i][COL.PROMISE_IN]).trim();
-        safeSlackPost(LATE_NOTIFY_CHANNEL_ID, `⚠️ ${name}さんが約束時間（${promiseTime}）から10分経過しましたが未登校です。`, "未登校Slack通知");
+        const ok = sendLineChecked(data[i][COL.STUDENT_LINE_ID], `【${SCHOOL_NAME}】\n${name}さん、約束から10分経ちました。自習室に来てください！`, LINE_ACCESS_TOKEN_STUDENT, name, '遅刻通知(本人)');
+        if (ok) {
+          sheet.getRange(i + 1, COL.STUDENT_LATE_NOTIF + 1).setValue('通知済');
+          const promiseTime = String(data[i][COL.PROMISE_IN] instanceof Date
+            ? Utilities.formatDate(data[i][COL.PROMISE_IN], 'Asia/Tokyo', 'HH:mm')
+            : data[i][COL.PROMISE_IN]).trim();
+          safeSlackPost(LATE_NOTIFY_CHANNEL_ID, `⚠️ ${name}さんが約束時間（${promiseTime}）から10分経過しましたが未登校です。`, "未登校Slack通知");
+        }
       }
       if (data[i][COL.PARENT_LATE_NOTIF] !== '通知済' && String(data[i][COL.PARENT_LINE_ID]).length > 10) {
-        sendLineWithToken(data[i][COL.PARENT_LINE_ID], `【${SCHOOL_NAME}】\n${name}さんが約束時間から10分経ちましたが未登校です。`, LINE_ACCESS_TOKEN_PARENT);
-        sheet.getRange(i + 1, COL.PARENT_LATE_NOTIF + 1).setValue('通知済');
+        const ok = sendLineChecked(data[i][COL.PARENT_LINE_ID], `【${SCHOOL_NAME}】\n${name}さんが約束時間から10分経ちましたが未登校です。`, LINE_ACCESS_TOKEN_PARENT, name, '遅刻通知(保護者)');
+        if (ok) sheet.getRange(i + 1, COL.PARENT_LATE_NOTIF + 1).setValue('通知済');
       }
     }
   }
@@ -613,18 +1092,41 @@ function checkCheckout() {
         const timeStr = Utilities.formatDate(threads[0].getMessages()[0].getDate(), 'Asia/Tokyo', 'HH:mm');
         sheet.getRange(i + 1, COL.CHECKOUT + 1).setValue(timeStr);
         if (String(data[i][COL.PARENT_LINE_ID]).length > 10) {
-          sendLineWithToken(data[i][COL.PARENT_LINE_ID], `【${SCHOOL_NAME}】\n${name}さんが${timeStr}に下校しました。`, LINE_ACCESS_TOKEN_PARENT);
-          sheet.getRange(i + 1, COL.PARENT_OUT_NOTIF + 1).setValue('退校通知済');
+          const ok = sendLineChecked(data[i][COL.PARENT_LINE_ID], `【${SCHOOL_NAME}】\n${name}さんが${timeStr}に下校しました。`, LINE_ACCESS_TOKEN_PARENT, name, '下校通知(保護者)');
+          if (ok) sheet.getRange(i + 1, COL.PARENT_OUT_NOTIF + 1).setValue('退校通知済');
         }
       }
     }
 
     const endMin = timeToMinutes(data[i][COL.PROMISE_OUT]);
     if (!data[i][COL.CHECKOUT] && !isNaN(endMin) && nowMin >= endMin - 10 && nowMin <= endMin - 5 && data[i][COL.STUDENT_OUT_NOTIF] !== '退校通知済') {
-      sendLineWithToken(data[i][COL.STUDENT_LINE_ID], `【${SCHOOL_NAME}】\n${name}さん、まもなく終了時間です。今日の振り返りを記入してから帰りましょう。お疲れ様でした！`, LINE_ACCESS_TOKEN_STUDENT);
-      sheet.getRange(i + 1, COL.STUDENT_OUT_NOTIF + 1).setValue('退校通知済');
+      const ok = sendLineChecked(data[i][COL.STUDENT_LINE_ID], `【${SCHOOL_NAME}】\n${name}さん、まもなく終了時間です。今日の振り返りを記入してから帰りましょう。お疲れ様でした！`, LINE_ACCESS_TOKEN_STUDENT, name, '下校前通知(本人)');
+      if (ok) sheet.getRange(i + 1, COL.STUDENT_OUT_NOTIF + 1).setValue('退校通知済');
     }
   }
+}
+
+/**
+ * 転送でDriveに残ったファイルを片付ける。
+ * 転送のたびに「リンクを知っている全員が閲覧可」のファイルが増えるので、
+ * 一定日数で自動的にゴミ箱へ移す。専用トリガーは増やさず日次処理に相乗りさせる。
+ */
+function cleanupForwardedFiles_() {
+  if (!DRIVE_FOLDER_ID) return;
+  const limit = new Date(Date.now() - FORWARD_FILE_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  const files = DriveApp.getFolderById(DRIVE_FOLDER_ID).getFiles();
+  let trashed = 0;
+  while (files.hasNext()) {
+    const file = files.next();
+    try {
+      if (file.isTrashed() || file.getDateCreated() > limit) continue;
+      file.setTrashed(true);
+      trashed++;
+    } catch (err) {
+      Logger.log("転送ファイルの片付けに失敗: " + file.getName() + " / " + err);
+    }
+  }
+  if (trashed) Logger.log(`転送ファイル ${trashed} 件をゴミ箱へ移しました（${FORWARD_FILE_RETENTION_DAYS}日経過分）`);
 }
 
 function resetDailyFlags() {
@@ -636,6 +1138,11 @@ function resetDailyFlags() {
   sheet.getRange(2, COL.CHECKOUT + 1, numRows, 1).clearContent();
   sheet.getRange(2, COL.PARENT_CHECKIN_NOTIF + 1, numRows, 5).clearContent();
   sheet.getRange(2, COL.NAME + 1, numRows, 1).setBackground(null);
+
+  // 送信失敗の通知抑止フラグは日付が変われば不要
+  PROPS.getKeys().filter(k => k.startsWith('fail_notif_')).forEach(k => PROPS.deleteProperty(k));
+
+  try { cleanupForwardedFiles_(); } catch (err) { Logger.log('転送ファイルの片付けで例外: ' + err); }
 }
 
 // ─── ユーティリティ ──────────────────────────────────────────────────
@@ -688,12 +1195,22 @@ function getTodayStr() {
 function getTodayDayOfWeek() {
   const val = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAME).getRange('A1').getValue();
   const m   = String(val).match(/\(([日月火水木金土])\)/);
-  return m ? m[1] : ['日','月','火','水','木','金','土'][new Date().getDay()];
+  return m ? m[1] : ['日', '月', '火', '水', '木', '金', '土'][new Date().getDay()];
 }
 
 // ─── トリガー管理 ────────────────────────────────────────────────────
 
-function setupTriggers() {
+/**
+ * トリガーを作り直す。**この関数自身をトリガーに登録しないこと。**
+ * 時間主導トリガーから呼ぶと、実行のたびに新しいトリガーが増え続け、
+ * プロジェクトの上限に達してすべての定期実行が止まる。
+ * 手動実行のときだけ引数が渡らないことを利用して、トリガー経由の実行を弾く。
+ */
+function setupTriggers(e) {
+  if (e) {
+    Logger.log('setupTriggers は手動実行専用です。トリガーからは実行できません');
+    return;
+  }
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('checkCheckin').timeBased().everyMinutes(5).create();
   ScriptApp.newTrigger('checkCheckout').timeBased().everyMinutes(5).create();
