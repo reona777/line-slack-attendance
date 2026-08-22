@@ -42,6 +42,7 @@ function loadScript() {
   return factory(
     {
       getScriptProperties: () => ({
+        getProperties: () => ({ ...PROPS }),
         getProperty: key => (key in PROPS ? PROPS[key] : null),
         setProperty: () => {},
         deleteProperty: () => {},
@@ -203,13 +204,13 @@ test('絵文字変換とSlack記法の展開をまとめて行う', () => {
 // 列は lineシート準拠: 0=生徒UID, 2=生徒名, 4=保護者UID, 6=対応生徒名
 const rows = [
   ['uid', 'lineName', 'name', '', 'parentUid', '', 'parentStudent'],
-  ['U_YAMAMOTO', '', '山本', '', 'P_YAMAMOTO', '', '山本'],
-  ['U_YAMAMOTOISAMU', '', '山本勇', '', 'P_YAMAMOTOISAMU', '', '山本勇'],
+  ['U_YAMADA', '', '山田', '', 'P_YAMADA', '', '山田'],
+  ['U_YAMADATARO', '', '山田太郎', '', 'P_YAMADATARO', '', '山田太郎'],
 ];
 
 test('完全一致を部分一致より優先する', () => {
-  const hit = lookupLineIds_(rows, '山本', 2, 0);
-  assert.deepStrictEqual(hit.ids, ['U_YAMAMOTO']);
+  const hit = lookupLineIds_(rows, '山田', 2, 0);
+  assert.deepStrictEqual(hit.ids, ['U_YAMADA']);
 });
 
 test('完全一致が無ければ部分一致に落とす', () => {
@@ -219,18 +220,18 @@ test('完全一致が無ければ部分一致に落とす', () => {
 });
 
 test('包含関係にある氏名にまたがる部分一致は送らない', () => {
-  // 「line-山本勇」は「山本」にも「山本勇」にも部分一致する。
+  // 「line-山田太郎」は「山田」にも「山田太郎」にも部分一致する。
   // どちらか一方を選ぶと他人に届きうるので送らない。
-  const hit = lookupLineIds_(rows, 'line-山本勇', 2, 0);
+  const hit = lookupLineIds_(rows, 'line-山田太郎', 2, 0);
   assert.deepStrictEqual(hit.ids, []);
-  assert.deepStrictEqual(hit.conflict.sort(), ['山本', '山本勇']);
+  assert.deepStrictEqual(hit.conflict.sort(), ['山田', '山田太郎']);
 });
 
 test('別々の氏名が同時に一致したら送らずconflictを返す', () => {
-  // 「山本」と「山本勇」の両方を含むチャンネル名
-  const hit = lookupLineIds_(rows, '山本と山本勇の枠', 2, 0);
+  // 「山田」と「山田太郎」の両方を含むチャンネル名
+  const hit = lookupLineIds_(rows, '山田と山田太郎の枠', 2, 0);
   assert.deepStrictEqual(hit.ids, []);
-  assert.deepStrictEqual(hit.conflict.sort(), ['山本', '山本勇']);
+  assert.deepStrictEqual(hit.conflict.sort(), ['山田', '山田太郎']);
 });
 
 test('同じ氏名が複数行あってもUIDが同じなら1件にまとめて送る', () => {
@@ -251,6 +252,6 @@ test('一致が無ければ空で返す', () => {
 });
 
 test('保護者側の列でも同じように引ける', () => {
-  const hit = lookupLineIds_(rows, '山本', 6, 4);
-  assert.deepStrictEqual(hit.ids, ['P_YAMAMOTO']);
+  const hit = lookupLineIds_(rows, '山田', 6, 4);
+  assert.deepStrictEqual(hit.ids, ['P_YAMADA']);
 });

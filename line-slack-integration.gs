@@ -4,50 +4,53 @@
 // 設定値はすべてスクリプトプロパティから読む。チャンネルID・トークン・シート名を
 // コードに書かない（組織ごとに違う値をリポジトリに残さないため）。
 
-const PROPS = PropertiesService.getScriptProperties();
+// スクリプトプロパティは getProperties() で一度にまとめて読む。getProperty() は1回ごとに
+// 往復通信が発生し、この定数ブロックは doPost が呼ばれるたび（捨てるだけの再送でも）
+// 毎回評価されるので、往復回数がそのまま応答時間に乗る。
+const PROPS = PropertiesService.getScriptProperties().getProperties();
 
 // LINE Channel Access Tokens
-const LINE_ACCESS_TOKEN_STUDENT  = PROPS.getProperty('LINE_ACCESS_TOKEN_STUDENT');
-const LINE_ACCESS_TOKEN_PARENT   = PROPS.getProperty('LINE_ACCESS_TOKEN_PARENT');
-const LINE_ACCESS_TOKEN_OFFICIAL = PROPS.getProperty('LINE_ACCESS_TOKEN_OFFICIAL');
+const LINE_ACCESS_TOKEN_STUDENT  = PROPS.LINE_ACCESS_TOKEN_STUDENT;
+const LINE_ACCESS_TOKEN_PARENT   = PROPS.LINE_ACCESS_TOKEN_PARENT;
+const LINE_ACCESS_TOKEN_OFFICIAL = PROPS.LINE_ACCESS_TOKEN_OFFICIAL;
 
 // Slack
-const SLACK_BOT_TOKEN = PROPS.getProperty('SLACK_BOT_TOKEN');
-const BOT_USER_ID         = PROPS.getProperty('BOT_USER_ID');
-const PARENT_BOT_USER_ID  = PROPS.getProperty('PARENT_BOT_USER_ID');
-const OFFICIAL_BOT_USER_ID = PROPS.getProperty('OFFICIAL_BOT_USER_ID');
-const PARENT_CHANNEL_ID        = PROPS.getProperty('PARENT_CHANNEL_ID');
-const OFFICIAL_LINE_CHANNEL_ID = PROPS.getProperty('OFFICIAL_LINE_CHANNEL_ID');
-const LATE_NOTIFY_CHANNEL_ID   = PROPS.getProperty('LATE_NOTIFY_CHANNEL_ID');
-const ERROR_NOTIFY_CHANNEL_ID  = PROPS.getProperty('ERROR_NOTIFY_CHANNEL_ID');
+const SLACK_BOT_TOKEN = PROPS.SLACK_BOT_TOKEN;
+const BOT_USER_ID         = PROPS.BOT_USER_ID;
+const PARENT_BOT_USER_ID  = PROPS.PARENT_BOT_USER_ID;
+const OFFICIAL_BOT_USER_ID = PROPS.OFFICIAL_BOT_USER_ID;
+const PARENT_CHANNEL_ID        = PROPS.PARENT_CHANNEL_ID;
+const OFFICIAL_LINE_CHANNEL_ID = PROPS.OFFICIAL_LINE_CHANNEL_ID;
+const LATE_NOTIFY_CHANNEL_ID   = PROPS.LATE_NOTIFY_CHANNEL_ID;
+const ERROR_NOTIFY_CHANNEL_ID  = PROPS.ERROR_NOTIFY_CHANNEL_ID;
 
 // 削除済みの旧ボットのユーザーID（カンマ区切り・任意）。
 // 表示名が現行ボットと同じだと、メンション候補や過去メッセージのコピペで
 // 旧ボット宛のメンションが作られることがあるため、これも転送コマンドとして受け付ける。
-const SLACK_LEGACY_BOT_USER_IDS = String(PROPS.getProperty('LEGACY_BOT_USER_IDS') || '')
+const SLACK_LEGACY_BOT_USER_IDS = String(PROPS.LEGACY_BOT_USER_IDS || '')
   .split(',').map(s => s.trim()).filter(Boolean);
 
 // Spreadsheet / Drive
-const SPREADSHEET_ID  = PROPS.getProperty('SPREADSHEET_ID');
-const DRIVE_FOLDER_ID = PROPS.getProperty('DRIVE_FOLDER_ID');
+const SPREADSHEET_ID  = PROPS.SPREADSHEET_ID;
+const DRIVE_FOLDER_ID = PROPS.DRIVE_FOLDER_ID;
 
 // Sheet names
-const SHEET_NAME      = PROPS.getProperty('ATTENDANCE_SHEET_NAME') || '出席管理';
-const LINE_SHEET_NAME = PROPS.getProperty('LINE_SHEET_NAME')        || 'line';
+const SHEET_NAME      = PROPS.ATTENDANCE_SHEET_NAME || '出席管理';
+const LINE_SHEET_NAME = PROPS.LINE_SHEET_NAME        || 'line';
 
 // Defaults
-const DEFAULT_CHANNEL = PROPS.getProperty('DEFAULT_CHANNEL') || 'line-general';
-const SCHOOL_NAME     = PROPS.getProperty('SCHOOL_NAME')     || '自習室';
+const DEFAULT_CHANNEL = PROPS.DEFAULT_CHANNEL || 'line-general';
+const SCHOOL_NAME     = PROPS.SCHOOL_NAME     || '自習室';
 
 // Webアプリを守る合言葉。未設定なら認証なしで動く（開発用）
-const ROSTER_TOKEN = PROPS.getProperty('ROSTER_TOKEN');
+const ROSTER_TOKEN = PROPS.ROSTER_TOKEN;
 
 // 転送でDriveに残したファイルを保持する日数
-const FORWARD_FILE_RETENTION_DAYS = Number(PROPS.getProperty('FORWARD_FILE_RETENTION_DAYS') || 90);
+const FORWARD_FILE_RETENTION_DAYS = Number(PROPS.FORWARD_FILE_RETENTION_DAYS || 90);
 
 // Gmail subject patterns for check-in / check-out detection
-const CHECKIN_SUBJECT_SUFFIX  = PROPS.getProperty('CHECKIN_SUBJECT_SUFFIX')  || '登校お知らせ';
-const CHECKOUT_SUBJECT_SUFFIX = PROPS.getProperty('CHECKOUT_SUBJECT_SUFFIX') || '下校お知らせ';
+const CHECKIN_SUBJECT_SUFFIX  = PROPS.CHECKIN_SUBJECT_SUFFIX  || '登校お知らせ';
+const CHECKOUT_SUBJECT_SUFFIX = PROPS.CHECKOUT_SUBJECT_SUFFIX || '下校お知らせ';
 
 const COL = {
   DAY_OF_WEEK          : 0,
@@ -100,6 +103,27 @@ function notifyApiError(service, action, target, response, extra) {
   } catch (err) {
     Logger.log('notifyApiError自体が失敗: ' + err);
   }
+}
+
+/**
+ * 転送処理が例外で落ちたときに知らせる。投稿先は notifyApiError と同じエラー通知チャンネル。
+ * 前段に中継を置いてLINEへ200を返すようにした結果、「失敗すればLINEが再送してくれる」という
+ * 偶然の保険が外れた。ここで黙って落とすと「LINEには来ているのにSlackに出ない」が無通知で
+ * 起きる（イベントIDはclaim済みなので、仮に再送が来ても捨てられる）。
+ */
+function notifyForwardCrash_(action, target, err) {
+  notifyApiError('転送', action, target, null,
+    String(err) + '\nこのメッセージは転送されていません。LINEを直接確認してください。');
+}
+
+/**
+ * 安全網の疎通確認。エディタから手動でだけ実行する（トリガーには登録しない）。
+ * 失敗通知は滅多に鳴らないので、鳴っていないのか壊れているのか区別がつかなくなる。
+ * これを実行して通知チャンネルに届けば、通知経路は生きている。
+ */
+function testForwardCrashNotify() {
+  notifyForwardCrash_('疎通確認（実際の失敗ではありません）', '手動実行',
+    new Error('これはテストです。転送は行われていません。'));
 }
 
 // ─── Slack / LINE 送信ヘルパー ───────────────────────────────────────
@@ -196,14 +220,15 @@ function sendLineChecked(to, msg, token, name, action) {
 
     const today   = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
     const propKey = `fail_notif_${name}_${action}_${today}`;
-    if (!PROPS.getProperty(propKey)) {
+    const props   = PropertiesService.getScriptProperties();
+    if (!props.getProperty(propKey)) {
       safeSlackPost(
         ERROR_NOTIFY_CHANNEL_ID,
         `📵 LINE送信に失敗したため「通知済」をセットしませんでした（次回トリガーで再送します）\n` +
         `対象：${name}（${action}）\nHTTP：${code}\n詳細：${res.getContentText()}`,
         'LINE送信失敗→通知済セット抑止'
       );
-      PROPS.setProperty(propKey, '1');
+      props.setProperty(propKey, '1');
     }
     return false;
   } catch (e) {
@@ -274,7 +299,9 @@ function syncStudentLineIds() {
 
 // ─── イベントの重複排除 ──────────────────────────────────────────────
 
-const EVENT_CLAIM_TTL_SEC = 21600;   // 6時間。Slackの再送ウィンドウより十分長い
+const EVENT_CLAIM_TTL_SEC  = 21600;              // 6時間。Slackの再送ウィンドウより十分長い
+const EVENT_CLAIM_PROP_KEY = "CLAIMED_EVENT_IDS";
+const EVENT_CLAIM_KEEP     = 200;                // 永続側で覚えておく処理済みイベントの件数
 
 /**
  * このイベントを「自分が処理する」と宣言する。
@@ -288,6 +315,13 @@ const EVENT_CLAIM_TTL_SEC = 21600;   // 6時間。Slackの再送ウィンドウ�
  * ロックを分単位で握ってしまい、その間に届いた再送がロック待ちで落ちて逆に不達になった。
  * 判定はCacheServiceだけで行い、ロックの保持をミリ秒に抑える。
  * シートへの記録は監査用なので recordEventId_ でロックの外・転送のあとに回す。
+ *
+ * **ところが CacheService は6時間を指定しても1分ほどで消えることがある。**
+ * 同一イベントの再送が62秒間隔で16回、全部「新規」として通り、同じ本文が16回転送された。
+ * 消えても例外は出ないので、コードもログも正常に見えたまま壊れる。
+ * 再送は例外ではなく常態という前提に立ち、キャッシュが消えていても止まるよう
+ * PropertiesService の処理済みリストを第二関門に置く。
+ * ロックの中で触ってよいのはここまで（シートI/Oは分単位になるので入れない）。
  */
 function claimEventId_(eventId) {
   const cache = CacheService.getScriptCache();
@@ -303,10 +337,48 @@ function claimEventId_(eventId) {
   }
   try {
     if (cache.get(key)) return "duplicate";
+    if (isClaimedInProps_(eventId)) {
+      cache.put(key, "1", EVENT_CLAIM_TTL_SEC);   // 消えていたキャッシュを温め直す
+      return "duplicate";
+    }
+    rememberClaimInProps_(eventId);
     cache.put(key, "1", EVENT_CLAIM_TTL_SEC);
     return "claimed";
   } finally {
     lock.releaseLock();
+  }
+}
+
+/**
+ * 処理済みイベントIDの永続リスト。キャッシュが消えても二重送信を止めるための第二関門。
+ * **読み書きに失敗しても転送は止めない**（キャッシュ判定だけで続行する）。
+ * ここで転送を止めると、プロパティが一時的に読めないだけで不達になってしまう。
+ */
+function readClaimedIds_() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(EVENT_CLAIM_PROP_KEY);
+    const ids = JSON.parse(raw || "[]");
+    return Array.isArray(ids) ? ids : [];
+  } catch (err) {
+    Logger.log("処理済みイベントIDの読み取りに失敗（キャッシュ判定だけで続行）: " + err);
+    return [];
+  }
+}
+
+function isClaimedInProps_(eventId) {
+  return readClaimedIds_().indexOf(eventId) >= 0;
+}
+
+function rememberClaimInProps_(eventId) {
+  try {
+    let ids = readClaimedIds_();
+    ids.push(eventId);
+    if (ids.length > EVENT_CLAIM_KEEP) ids = ids.slice(ids.length - EVENT_CLAIM_KEEP);
+    // 1プロパティ9KBの上限に当てないよう、長いIDが続いたときは古い方から捨てる
+    while (ids.length > 1 && JSON.stringify(ids).length > 8000) ids = ids.slice(1);
+    PropertiesService.getScriptProperties().setProperty(EVENT_CLAIM_PROP_KEY, JSON.stringify(ids));
+  } catch (err) {
+    Logger.log("処理済みイベントIDの記録に失敗（転送は続行）: " + err);
   }
 }
 
@@ -417,7 +489,20 @@ function doGet(e) {
 }
 
 function doPost(e) {
-  const data = JSON.parse(e.postData.contents);
+  let data;
+  try {
+    data = JSON.parse(e.postData.contents);
+  } catch (err) {
+    // 解釈できない本文は再送されても直らない。捨てる前に必ず知らせる。
+    notifyForwardCrash_('doPost 本文の解釈', '不明', err);
+    return ContentService.createTextOutput("OK");
+  }
+
+  // 死活監視のカナリア。シートも名簿も触らずに最短で返す（health-check.gs を参照）
+  if (data.canary) {
+    recordCanary_(data.canary);
+    return ContentService.createTextOutput("OK");
+  }
 
   // LINE一括送信
   if (data.students) {
@@ -513,6 +598,10 @@ function doPost(e) {
           "メンションの直後に「転送」「保護者」「全員」のいずれかを、空白で区切って書いてください。");
       }
       return ContentService.createTextOutput("OK");
+    } catch (err) {
+      // 黙って落とすと、依頼した本人はLINEに届いたつもりのまま気づけない。
+      notifyForwardCrash_('Slack→LINE転送', data.event.channel, err);
+      return ContentService.createTextOutput("OK");
     } finally {
       // 監査用。「記録あり＝claim済み」の意味を保つため、本処理が例外で落ちても残す
       recordEventId_(SPREADSHEET_ID, eventId);
@@ -521,10 +610,12 @@ function doPost(e) {
 
   // LINEからのWebhook（生徒・保護者・公式）
   if (data.events) {
-    const sheet  = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(LINE_SHEET_NAME);
-    const values = sheet.getDataRange().getValues();
     const isParentWebhook   = (data.destination === PARENT_BOT_USER_ID);
     const isOfficialWebhook = (data.destination === OFFICIAL_BOT_USER_ID);
+    // 名簿は実際に転送するときだけ開く。捨てるだけの再送でシートを読むと応答が数秒かかり、
+    // LINEに「失敗」と判定されて再送が止まらなくなる。
+    let sheet  = null;
+    let values = null;
 
     data.events.forEach(event => {
       if (event.type === "message" && ["text", "image", "file", "sticker"].includes(event.message.type)) {
@@ -842,7 +933,7 @@ function notifyForwardFailure_(channel, reason) {
 /**
  * チャンネル名に対応するLINE IDを lineシートから拾う。
  * ・完全一致を優先し、1件も無ければ部分一致に落とす
- *   （「山本」と「山本勇」のような包含関係で他人に飛ぶのを防ぐ）
+ *   （「山田」と「山田太郎」のような包含関係で他人に飛ぶのを防ぐ）
  * ・同じ氏名の行が複数あれば全員分を返す（保護者が父母2人など）
  * ・同一UIDの重複登録は1件にまとめる
  * ・別々の氏名が同時に一致したときは送らず conflict に氏名を入れて返す
@@ -1140,7 +1231,8 @@ function resetDailyFlags() {
   sheet.getRange(2, COL.NAME + 1, numRows, 1).setBackground(null);
 
   // 送信失敗の通知抑止フラグは日付が変われば不要
-  PROPS.getKeys().filter(k => k.startsWith('fail_notif_')).forEach(k => PROPS.deleteProperty(k));
+  const props = PropertiesService.getScriptProperties();
+  props.getKeys().filter(k => k.startsWith('fail_notif_')).forEach(k => props.deleteProperty(k));
 
   try { cleanupForwardedFiles_(); } catch (err) { Logger.log('転送ファイルの片付けで例外: ' + err); }
 }
