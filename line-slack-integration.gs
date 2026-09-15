@@ -45,6 +45,13 @@ const SCHOOL_NAME     = PROPS.SCHOOL_NAME     || '自習室';
 // Webアプリを守る合言葉。未設定なら認証なしで動く（開発用）
 const ROSTER_TOKEN = PROPS.ROSTER_TOKEN;
 
+// 一括LINE送信の結果を控えておくプロパティ。POSTの応答はGoogleのウェブアプリ層を経由するので、
+// こちらが返しても呼び出し側に届かないことがある（29件・53秒の実行で、応答が /exec へのGETに
+// 化けて doGet の unauthorized が返った）。送信はできているのに送信元は結果が分からず、
+// 毎回「確認できませんでした」を通知する羽目になる。
+// ここに残しておけば doGet の action=lessonSendResult で後から拾える。
+const LESSON_SEND_RESULT_KEY = 'LESSON_LAST_SEND_RESULT';
+
 // 転送でDriveに残したファイルを保持する日数
 const FORWARD_FILE_RETENTION_DAYS = Number(PROPS.FORWARD_FILE_RETENTION_DAYS || 90);
 
@@ -445,12 +452,130 @@ function isAuthorizedRosterRequest_(given) {
   return String(given || "") === ROSTER_TOKEN;
 }
 
+/**
+ * 一括送信の結果を控える。requestId を送ってこない呼び出し（送信ページなど）では何もしない。
+ * **保存に失敗しても例外を外に出さない。** ここで転ぶとLINEを送り終えた応答まで巻き添えになる。
+ */
+function saveBulkSendResult_(requestId, results) {
+  if (!requestId) return;
+  try {
+    const pack = list => JSON.stringify({
+      requestId: String(requestId),
+      savedAt: new Date().toISOString(),
+      results: list,
+    });
+    let slim = results.map(r => {
+      const item = { name: r.name, status: r.status };
+      if (r.recipient) item.recipient = r.recipient;
+      if (r.code !== undefined && r.code !== null) item.code = r.code;
+      if (r.error) item.error = String(r.error).slice(0, 120);
+      return item;
+    });
+    // 1プロパティ9KBの上限。溢れそうなときは理由の文言から捨てる（分類に要るのは status と code）。
+    if (pack(slim).length > 8000) slim = slim.map(r => { delete r.error; return r; });
+    PropertiesService.getScriptProperties().setProperty(LESSON_SEND_RESULT_KEY, pack(slim));
+  } catch (err) {
+    Logger.log('一括送信結果の控えを保存できませんでした（送信自体は完了しています）: ' + err);
+  }
+}
+
+/**
+ * 通知チャンネルへ投げる。**戻りの ok まで見る。**
+ * notifyApiError は muteHttpExceptions のまま応答を捨てているので、投稿に失敗しても
+ * 何も残らず「通知が出ていない＝正常」の根拠に使えない。ここは同じ轍を踏まない。
+ * 投稿できたかを返す。失敗しても例外は投げない（呼び出し元を巻き込まない）。
+ */
+function postToErrorChannel_(text) {
+  try {
+    const res = UrlFetchApp.fetch('https://slack.com/api/chat.postMessage', {
+      method: 'post',
+      contentType: 'application/json; charset=utf-8',
+      headers: { 'Authorization': 'Bearer ' + SLACK_BOT_TOKEN },
+      payload: JSON.stringify({ channel: ERROR_NOTIFY_CHANNEL_ID, text: text }),
+      muteHttpExceptions: true
+    });
+    const code = res.getResponseCode();
+    const body = JSON.parse(res.getContentText() || '{}');
+    if (code !== 200 || body.ok !== true) {
+      Logger.log('通知チャンネルへの投稿に失敗: HTTP ' + code + ' / ' + res.getContentText());
+      return false;
+    }
+    return true;
+  } catch (err) {
+    Logger.log('通知チャンネルへの投稿で例外: ' + err);
+    return false;
+  }
+}
+
+/**
+ * 授業リマインドが今日ここへ届いたかを見張る。13時台の日次トリガーから呼ぶ。
+ *
+ * 送信側（GitHub Actions）はランナーごと消えることがあり、そうなると**ワークフローの
+ * 中からは何も通知できない**。打ち切りと手動キャンセルは送信側で拾えるようにしたが、
+ * ランナー消失とハングでは通知ステップ自体が動かない。受け取る側から見るのが確実。
+ *
+ * 判定は一括送信の控えの savedAt。対象が0件の日も送信側が空のPOSTを1本投げてくるので、
+ * 「授業が無い日」と「止まった日」を取り違えない。
+ */
+function checkLessonReminderArrived() {
+  const today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+  let savedDay = '';
+  try {
+    const parsed = JSON.parse(PropertiesService.getScriptProperties().getProperty(LESSON_SEND_RESULT_KEY) || 'null');
+    if (parsed && parsed.savedAt) {
+      savedDay = Utilities.formatDate(new Date(parsed.savedAt), 'Asia/Tokyo', 'yyyy-MM-dd');
+    }
+  } catch (err) {
+    Logger.log('授業リマインドの控えを読めませんでした: ' + err);
+  }
+  if (savedDay === today) return;
+  postToErrorChannel_(
+    '🚨 授業リマインドが今日まだ届いていません\n' +
+    '本番も予備の再実行もGASに到達していません。' +
+    '明日の授業のLINEが生徒へ送られていない可能性が高いです。\n' +
+    'リマインド側のGitHub Actionsの実行を確認してください。\n' +
+    '最後に受け取った日：' + (savedDay || '記録なし')
+  );
+}
+
+/**
+ * 上の見張りを毎日13時台に動かす。エディタから1回実行すれば足りる。
+ * **送信時刻と同じ時間帯には置けない。** GASの時間主導トリガーは分を指定できず、
+ * atHour(12) は12:05〜12:35に振れるので、12:07の本番より先に動いて毎日誤検知する。
+ * 12:17の予備より確実に後ろになる13時台に置く。
+ */
+function installLessonWatchTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'checkLessonReminderArrived')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('checkLessonReminderArrived').timeBased().atHour(13).everyDays(1).create();
+  Logger.log('授業リマインドの到着監視トリガーを13時台に設定しました');
+}
+
 function doGet(e) {
   const callback = e && e.parameter ? e.parameter.callback : "";
 
   if (!isAuthorizedRosterRequest_(e && e.parameter ? e.parameter.token : "")) {
     const denied = JSON.stringify({ error: "unauthorized" });
     return ContentService.createTextOutput(callback ? callback + '(' + denied + ')' : denied)
+      .setMimeType(ContentService.MimeType.JAVASCRIPT);
+  }
+
+  // 一括送信の結果の引き取り口。POSTの応答を受け取れなかった送信元がここへ取りに来る。
+  // **シートを一切読まずに返す。** ここが重いと、取りこぼしの原因と同じ詰まり方をする。
+  if (e && e.parameter && e.parameter.action === 'lessonSendResult') {
+    const wanted = String(e.parameter.requestId || "");
+    let saved = null;
+    if (wanted) {
+      try {
+        const parsed = JSON.parse(PropertiesService.getScriptProperties().getProperty(LESSON_SEND_RESULT_KEY) || 'null');
+        if (parsed && String(parsed.requestId) === wanted) saved = parsed;
+      } catch (err) {
+        Logger.log('一括送信結果の控えを読めませんでした: ' + err);
+      }
+    }
+    const json = JSON.stringify(saved || { requestId: null, results: null });
+    return ContentService.createTextOutput(callback ? callback + '(' + json + ')' : json)
       .setMimeType(ContentService.MimeType.JAVASCRIPT);
   }
 
@@ -551,6 +676,8 @@ function doPost(e) {
         return { name: s.name, status: 'failed', error: String(err) };
       }
     });
+    // 応答が届かなかったときのために控える。返す前に置くので、応答が化けても結果は残る。
+    saveBulkSendResult_(data.requestId, results);
     return ContentService.createTextOutput(JSON.stringify({ results })).setMimeType(ContentService.MimeType.JSON);
   }
 
